@@ -19,8 +19,9 @@ public class ScreenReaderService extends AccessibilityService {
         void onScreenContentChanged();
     }
 
-    private static final int MAX_QUESTIONS_PER_SCAN = 2;
+    private static final int MAX_VISIBLE_QUESTIONS = 2;
     private static final Pattern QUESTION_NUM_PATTERN = Pattern.compile("^(?:soal\\s*|no\\.?\\s*)?(\\d{1,3})\\s*[.):\\-]\\s*(.*)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OPTION_PREFIX_PATTERN = Pattern.compile("^[A-Ea-e][.)]\\s+.*");
     private static ScreenReaderService instance;
     private static ScreenChangeListener listener;
 
@@ -68,7 +69,6 @@ public class ScreenReaderService extends AccessibilityService {
         List<String> lines = new ArrayList<>();
 
         DisplayMetrics dm = instance.getResources().getDisplayMetrics();
-        int defaultTopY = (int) (72 * dm.density);
         int screenBottomY = dm.heightPixels;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -76,12 +76,11 @@ public class ScreenReaderService extends AccessibilityService {
             if (windows != null) {
                 for (AccessibilityWindowInfo win : windows) {
                     if (win == null) continue;
-                    int type = win.getType();
-                    if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    if (win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                         Rect imeBounds = new Rect();
                         win.getBoundsInScreen(imeBounds);
                         if (imeBounds.top > 150) {
-                            screenBottomY = Math.min(screenBottomY, imeBounds.top + (int) (60 * dm.density));
+                            screenBottomY = Math.min(screenBottomY, imeBounds.top + (int) (80 * dm.density));
                         }
                     }
                 }
@@ -97,10 +96,9 @@ public class ScreenReaderService extends AccessibilityService {
                         CharSequence pkg = root.getPackageName();
                         if (pkg != null && !"rkr.simplekeyboard.inputmethod".equals(pkg.toString())) {
                             root.refresh();
-                            int viewportTop = findScrollContainerTop(root, defaultTopY);
-                            String[] lastTypeTag = new String[]{""};
-                            int[] questionCount = new int[]{0};
-                            collectVisibleNodes(root, viewportTop, screenBottomY, lastTypeTag, questionCount, lines);
+                            String[] state = new String[]{"", ""};
+                            int[] counters = new int[]{0, 0};
+                            collectAllWebAndNativeText(root, screenBottomY, state, counters, lines);
                         }
                     }
                 }
@@ -113,10 +111,9 @@ public class ScreenReaderService extends AccessibilityService {
                 CharSequence pkg = activeRoot.getPackageName();
                 if (pkg == null || !"rkr.simplekeyboard.inputmethod".equals(pkg.toString())) {
                     activeRoot.refresh();
-                    int viewportTop = findScrollContainerTop(activeRoot, defaultTopY);
-                    String[] lastTypeTag = new String[]{""};
-                    int[] questionCount = new int[]{0};
-                    collectVisibleNodes(activeRoot, viewportTop, screenBottomY, lastTypeTag, questionCount, lines);
+                    String[] state = new String[]{"", ""};
+                    int[] counters = new int[]{0, 0};
+                    collectAllWebAndNativeText(activeRoot, screenBottomY, state, counters, lines);
                 }
             }
         }
@@ -127,24 +124,6 @@ public class ScreenReaderService extends AccessibilityService {
             sb.append(line);
         }
         return sb.toString();
-    }
-
-    private static int findScrollContainerTop(AccessibilityNodeInfo node, int fallbackTop) {
-        if (node == null) return fallbackTop;
-        CharSequence cls = node.getClassName();
-        if (node.isScrollable() || (cls != null && cls.toString().contains("WebView"))) {
-            Rect r = new Rect();
-            node.getBoundsInScreen(r);
-            if (r.top > 0) {
-                return Math.max(r.top, fallbackTop);
-            }
-        }
-        int count = node.getChildCount();
-        for (int i = 0; i < count; i++) {
-            int found = findScrollContainerTop(node.getChild(i), -1);
-            if (found > 0) return Math.max(found, fallbackTop);
-        }
-        return fallbackTop;
     }
 
     private static String detectElementTypeTag(AccessibilityNodeInfo node, String clsLower) {
@@ -158,67 +137,72 @@ public class ScreenReaderService extends AccessibilityService {
         }
 
         if (clsLower.contains("checkbox") || roleDesc.contains("check box") || roleDesc.contains("kotak centang")) {
-            return "[TIPE: KOTAK CENTANG / PGK]";
+            return "[ELEMEN: KOTAK CENTANG / PGK]";
         }
         if (clsLower.contains("radiobutton") || roleDesc.contains("radio button") || roleDesc.contains("tombol radio")) {
-            return "[TIPE: BULAT / PG-BENAR-SALAH]";
+            return "[ELEMEN: TOMBOL BULAT / PG]";
         }
         if (node.isEditable() || clsLower.contains("edittext")) {
             if (node.isMultiLine()) {
-                return "[TIPE: PARAGRAF / ISIAN-URAIAN]";
+                return "[ELEMEN: PARAGRAF / URAIAN]";
             } else {
-                return "[TIPE: JAWABAN SINGKAT / ISIAN]";
+                return "[ELEMEN: ISIAN SINGKAT]";
             }
         }
         return "";
     }
 
-    private static boolean collectVisibleNodes(
+    private static boolean collectAllWebAndNativeText(
             AccessibilityNodeInfo node,
-            int viewportTop,
             int viewportBottom,
-            String[] lastTypeTag,
-            int[] questionCount,
+            String[] state,
+            int[] counters,
             List<String> out
     ) {
         if (node == null) return false;
-        if (questionCount[0] > MAX_QUESTIONS_PER_SCAN) return true;
+        if (counters[0] > MAX_VISIBLE_QUESTIONS) return true;
 
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
 
-        boolean isInVisibleArea = bounds.height() > 0
-                && bounds.bottom > viewportTop
-                && bounds.top < viewportBottom;
+        if (counters[0] >= 1 && bounds.height() > 0 && bounds.top > viewportBottom + 120) {
+            return true;
+        }
 
         String cls = node.getClassName() != null ? node.getClassName().toString().toLowerCase() : "";
         boolean isImg = cls.contains("image") || cls.contains("svg") || cls.contains("canvas");
         String uiTypeTag = detectElementTypeTag(node, cls);
 
-        if (isInVisibleArea) {
+        if (!isBrowserChromeUi(node)) {
+            if (!uiTypeTag.isEmpty()) {
+                if (!uiTypeTag.equals(state[0])) {
+                    state[0] = uiTypeTag;
+                    counters[1] = 0;
+                    out.add(uiTypeTag);
+                }
+                if (uiTypeTag.contains("KOTAK CENTANG") || uiTypeTag.contains("TOMBOL BULAT")) {
+                    state[1] = uiTypeTag;
+                }
+            }
+
             String textStr = node.getText() != null ? node.getText().toString().trim() : "";
             String descStr = node.getContentDescription() != null ? node.getContentDescription().toString().trim() : "";
+            String hintStr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.getHintText() != null)
+                    ? node.getHintText().toString().trim() : "";
             String tooltipStr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.getTooltipText() != null)
                     ? node.getTooltipText().toString().trim() : "";
 
             if (!textStr.isEmpty() && !isNoiseUiText(textStr)) {
-                if (addFormattedLine(out, textStr, lastTypeTag, questionCount)) {
-                    return true;
-                }
-            }
-            if (!uiTypeTag.isEmpty() && !uiTypeTag.equals(lastTypeTag[0])) {
-                lastTypeTag[0] = uiTypeTag;
-                out.add(uiTypeTag);
+                if (processLine(out, textStr, state, counters)) return true;
             }
             if (!descStr.isEmpty() && !descStr.equals(textStr) && !isNoiseUiText(descStr)) {
-                if (addFormattedLine(out, isImg ? "[Gambar Soal]: " + descStr : descStr, lastTypeTag, questionCount)) {
-                    return true;
-                }
+                if (processLine(out, isImg ? "[Gambar Soal]: " + descStr : descStr, state, counters)) return true;
+            }
+            if (!hintStr.isEmpty() && !hintStr.equals(textStr) && !hintStr.equals(descStr) && !isNoiseUiText(hintStr)) {
+                if (processLine(out, hintStr, state, counters)) return true;
             }
             if (!tooltipStr.isEmpty() && !tooltipStr.equals(textStr) && !tooltipStr.equals(descStr) && !isNoiseUiText(tooltipStr)) {
-                if (addFormattedLine(out, "[Keterangan Gambar]: " + tooltipStr, lastTypeTag, questionCount)) {
-                    return true;
-                }
+                if (processLine(out, "[Keterangan Gambar]: " + tooltipStr, state, counters)) return true;
             }
         }
 
@@ -226,7 +210,7 @@ public class ScreenReaderService extends AccessibilityService {
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                if (collectVisibleNodes(child, viewportTop, viewportBottom, lastTypeTag, questionCount, out)) {
+                if (collectAllWebAndNativeText(child, viewportBottom, state, counters, out)) {
                     return true;
                 }
             }
@@ -234,20 +218,56 @@ public class ScreenReaderService extends AccessibilityService {
         return false;
     }
 
-    private static boolean addFormattedLine(List<String> out, String rawLine, String[] lastTypeTag, int[] questionCount) {
+    private static boolean isBrowserChromeUi(AccessibilityNodeInfo node) {
+        String viewId = node.getViewIdResourceName();
+        if (viewId != null) {
+            String idLower = viewId.toLowerCase();
+            if (idLower.contains("url_bar")
+                    || idLower.contains("toolbar")
+                    || idLower.contains("tab_switcher")
+                    || idLower.contains("menu_button")
+                    || idLower.contains("find_in_page")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean processLine(
+            List<String> out,
+            String rawLine,
+            String[] state,
+            int[] counters
+    ) {
         Matcher m = QUESTION_NUM_PATTERN.matcher(rawLine);
         if (m.matches()) {
-            questionCount[0]++;
-            if (questionCount[0] > MAX_QUESTIONS_PER_SCAN) {
+            counters[0]++;
+            if (counters[0] > MAX_VISIBLE_QUESTIONS) {
                 return true;
             }
             String qNum = m.group(1);
             String rest = m.group(2) != null ? m.group(2).trim() : "";
-            lastTypeTag[0] = "";
-            out.add("[SOAL NOMOR " + qNum + "] " + qNum + ". " + rest);
-        } else {
-            out.add(rawLine);
+            state[0] = "";
+            state[1] = "";
+            counters[1] = 0;
+            out.add("\n[SOAL NOMOR " + qNum + "] " + qNum + ". " + rest);
+            return false;
         }
+
+        String formatted = rawLine;
+        if (!state[1].isEmpty() && !rawLine.startsWith("[")) {
+            char optLetter = (char) ('A' + Math.min(counters[1], 25));
+            counters[1]++;
+            state[1] = "";
+            if (!OPTION_PREFIX_PATTERN.matcher(rawLine).matches()) {
+                formatted = optLetter + ". " + rawLine;
+            }
+        }
+
+        if (!out.isEmpty() && out.get(out.size() - 1).equals(formatted)) {
+            return false;
+        }
+        out.add(formatted);
         return false;
     }
 
@@ -258,6 +278,7 @@ public class ScreenReaderService extends AccessibilityService {
                 || lower.equals("batalkan pilihan")
                 || lower.equals("kirim")
                 || lower.equals("kosongkan formulir")
-                || lower.equals("jawaban anda");
+                || lower.equals("jawaban anda")
+                || lower.matches("^\\d+/\\d+$");
     }
-}
+                }
