@@ -1,10 +1,8 @@
 package rkr.simplekeyboard.inputmethod.ai;
 
 import android.accessibilityservice.AccessibilityService;
-import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
-import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -19,7 +17,7 @@ public class ScreenReaderService extends AccessibilityService {
         void onScreenContentChanged();
     }
 
-    private static final int MAX_VISIBLE_QUESTIONS = 2;
+    private static final int MAX_QUESTIONS_PER_SCAN = 2;
     private static final Pattern QUESTION_NUM_PATTERN = Pattern.compile("^(?:soal\\s*|no\\.?\\s*)?(\\d{1,3})\\s*[.):\\-]\\s*(.*)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern OPTION_PREFIX_PATTERN = Pattern.compile("^[A-Ea-e][.)]\\s+.*");
     private static ScreenReaderService instance;
@@ -68,25 +66,13 @@ public class ScreenReaderService extends AccessibilityService {
         if (instance == null) return "";
         List<String> lines = new ArrayList<>();
 
-        DisplayMetrics dm = instance.getResources().getDisplayMetrics();
-        int screenBottomY = dm.heightPixels;
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             List<AccessibilityWindowInfo> windows = instance.getWindows();
             if (windows != null) {
                 for (AccessibilityWindowInfo win : windows) {
                     if (win == null) continue;
-                    if (win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                        Rect imeBounds = new Rect();
-                        win.getBoundsInScreen(imeBounds);
-                        if (imeBounds.top > 150) {
-                            screenBottomY = Math.min(screenBottomY, imeBounds.top + (int) (80 * dm.density));
-                        }
-                    }
-                }
-                for (AccessibilityWindowInfo win : windows) {
-                    if (win == null) continue;
                     int type = win.getType();
+                    // Lewati jendela keyboard & sistem; baca jendela aplikasi/browser secara penuh termasuk yang tertutup di bawah keyboard
                     if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
                             || type == AccessibilityWindowInfo.TYPE_SYSTEM) {
                         continue;
@@ -96,9 +82,9 @@ public class ScreenReaderService extends AccessibilityService {
                         CharSequence pkg = root.getPackageName();
                         if (pkg != null && !"rkr.simplekeyboard.inputmethod".equals(pkg.toString())) {
                             root.refresh();
-                            String[] state = new String[]{"", ""};
-                            int[] counters = new int[]{0, 0};
-                            collectAllWebAndNativeText(root, screenBottomY, state, counters, lines);
+                            String[] state = new String[]{"", ""}; // [0]=lastTypeTag, [1]=pendingOptionTag
+                            int[] counters = new int[]{0, 0}; // [0]=questionCount, [1]=optionIndex
+                            collectFullPageContent(root, state, counters, lines);
                         }
                     }
                 }
@@ -113,7 +99,7 @@ public class ScreenReaderService extends AccessibilityService {
                     activeRoot.refresh();
                     String[] state = new String[]{"", ""};
                     int[] counters = new int[]{0, 0};
-                    collectAllWebAndNativeText(activeRoot, screenBottomY, state, counters, lines);
+                    collectFullPageContent(activeRoot, state, counters, lines);
                 }
             }
         }
@@ -152,22 +138,15 @@ public class ScreenReaderService extends AccessibilityService {
         return "";
     }
 
-    private static boolean collectAllWebAndNativeText(
+    private static boolean collectFullPageContent(
             AccessibilityNodeInfo node,
-            int viewportBottom,
             String[] state,
             int[] counters,
             List<String> out
     ) {
         if (node == null) return false;
-        if (counters[0] > MAX_VISIBLE_QUESTIONS) return true;
-
-        Rect bounds = new Rect();
-        node.getBoundsInScreen(bounds);
-
-        if (counters[0] >= 1 && bounds.height() > 0 && bounds.top > viewportBottom + 120) {
-            return true;
-        }
+        // Berhenti otomatis hanya setelah 2 soal beserta seluruh opsinya selesai terbaca
+        if (counters[0] > MAX_QUESTIONS_PER_SCAN) return true;
 
         String cls = node.getClassName() != null ? node.getClassName().toString().toLowerCase() : "";
         boolean isImg = cls.contains("image") || cls.contains("svg") || cls.contains("canvas");
@@ -175,6 +154,11 @@ public class ScreenReaderService extends AccessibilityService {
 
         if (!isBrowserChromeUi(node)) {
             if (!uiTypeTag.isEmpty()) {
+                // Jika soal tanpa nomor langsung memunculkan opsi/input, anggap sebagai 1 soal aktif
+                if (counters[0] == 0) {
+                    counters[0] = 1;
+                    out.add("\n[SOAL ASLI]");
+                }
                 if (!uiTypeTag.equals(state[0])) {
                     state[0] = uiTypeTag;
                     counters[1] = 0;
@@ -210,7 +194,7 @@ public class ScreenReaderService extends AccessibilityService {
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                if (collectAllWebAndNativeText(child, viewportBottom, state, counters, out)) {
+                if (collectFullPageContent(child, state, counters, out)) {
                     return true;
                 }
             }
@@ -242,7 +226,7 @@ public class ScreenReaderService extends AccessibilityService {
         Matcher m = QUESTION_NUM_PATTERN.matcher(rawLine);
         if (m.matches()) {
             counters[0]++;
-            if (counters[0] > MAX_VISIBLE_QUESTIONS) {
+            if (counters[0] > MAX_QUESTIONS_PER_SCAN) {
                 return true;
             }
             String qNum = m.group(1);
@@ -250,7 +234,7 @@ public class ScreenReaderService extends AccessibilityService {
             state[0] = "";
             state[1] = "";
             counters[1] = 0;
-            out.add("\n[SOAL NOMOR " + qNum + "] " + qNum + ". " + rest);
+            out.add("\n[SOAL ASLI NOMOR " + qNum + "] " + qNum + ". " + rest);
             return false;
         }
 
@@ -261,6 +245,11 @@ public class ScreenReaderService extends AccessibilityService {
             state[1] = "";
             if (!OPTION_PREFIX_PATTERN.matcher(rawLine).matches()) {
                 formatted = optLetter + ". " + rawLine;
+            }
+        } else if (counters[0] == 0 && !rawLine.startsWith("[")) {
+            // Teks yang muncul sebelum soal mana pun otomatis ditandai sebagai Wacana / Teks Pengantar
+            if (out.isEmpty() || !"[TEKS WACANA / BACAAN]".equals(out.get(0))) {
+                out.add(0, "[TEKS WACANA / BACAAN]");
             }
         }
 
@@ -281,4 +270,4 @@ public class ScreenReaderService extends AccessibilityService {
                 || lower.equals("jawaban anda")
                 || lower.matches("^\\d+/\\d+$");
     }
-                }
+}
